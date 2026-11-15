@@ -125,8 +125,10 @@ const GRAPH_OPTIMIZATION_LEVEL: NonNullable<
 // already lets ORT partition unsupported ops to CPU; this catch handles the
 // harder case where the whole GPU EP fails to start. Returns the provider
 // list the session was ACTUALLY created with, so callers can report it.
+// Takes the model's file path rather than its bytes: ORT reads the file
+// natively, so no JS copy of the 86 MB model lingers on the heap afterwards.
 async function createSessionWithFallback(
-  modelBuffer: ArrayBuffer | Uint8Array,
+  modelPath: string,
   providers: string[]
 ): Promise<{ session: ort.InferenceSession; effective: string[] }> {
   // Logged BEFORE the call, not after: this is the one native frame that can
@@ -138,7 +140,7 @@ async function createSessionWithFallback(
     )}] graphOptimizationLevel=${GRAPH_OPTIMIZATION_LEVEL} arch=${process.arch}`
   );
   try {
-    const session = await ort.InferenceSession.create(Buffer.from(modelBuffer), {
+    const session = await ort.InferenceSession.create(modelPath, {
       executionProviders: providers as ort.InferenceSession.ExecutionProviderConfig[],
       graphOptimizationLevel: GRAPH_OPTIMIZATION_LEVEL,
     });
@@ -154,7 +156,7 @@ async function createSessionWithFallback(
     console.log(
       `[TTS Worker] Creating ONNX session: providers=[cpu] graphOptimizationLevel=${GRAPH_OPTIMIZATION_LEVEL}`
     );
-    const session = await ort.InferenceSession.create(Buffer.from(modelBuffer), {
+    const session = await ort.InferenceSession.create(modelPath, {
       executionProviders: ["cpu"] as ort.InferenceSession.ExecutionProviderConfig[],
       graphOptimizationLevel: GRAPH_OPTIMIZATION_LEVEL,
     });
@@ -231,8 +233,9 @@ async function rebuildSessionCpuOnly(): Promise<void> {
   if (!cachedModelId) throw new Error("No model to rebuild");
   if (cachedProvidersKey) runtimeFailedProviderKeys.add(cachedProvidersKey);
   const old = cachedSession;
-  const modelBuffer = await getModel(cachedModelId);
-  const { session, effective } = await createSessionWithFallback(modelBuffer, ["cpu"]);
+  const { session, effective } = await createSessionWithFallback(getModelPath(cachedModelId), [
+    "cpu",
+  ]);
   cachedSession = session;
   cachedProvidersKey = "cpu";
   cachedEffective = effective;
@@ -396,12 +399,9 @@ function tokenize(phonemes: string): number[] {
   return [...phonemes].map((char) => vocab[char] || fallback_char);
 }
 
-async function getModel(_id: string): Promise<ArrayBuffer> {
+function getModelPath(_id: string): string {
   // Only model_q8f16 is embedded
-  const modelPath = path.join(MODELS_DIR, "model_q8f16.onnx");
-  const data = await fs.readFile(modelPath);
-  console.log("Loaded embedded model:", modelPath);
-  return new Uint8Array(data).buffer;
+  return path.join(MODELS_DIR, "model_q8f16.onnx");
 }
 
 async function getVoiceFile(id: string): Promise<ArrayBuffer> {
@@ -739,8 +739,10 @@ async function ensureSession(
   }
 
   const old = cachedSession;
-  const modelBuffer = await getModel(model);
-  const { session, effective } = await createSessionWithFallback(modelBuffer, effectiveRequested);
+  const { session, effective } = await createSessionWithFallback(
+    getModelPath(model),
+    effectiveRequested
+  );
   cachedSession = session;
   cachedModelId = model;
   cachedProvidersKey = effectiveKey;
