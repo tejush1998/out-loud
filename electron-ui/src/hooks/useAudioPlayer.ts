@@ -1,6 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { Mp3Encoder } from "@breezystack/lamejs";
-import { track } from "../lib/analytics";
 
 // Audio export formats offered by the Download button.
 export type AudioFormat = "wav" | "mp3";
@@ -48,10 +47,7 @@ interface AudioPlayerState {
   isExporting: boolean;
 }
 
-export function useAudioPlayer(
-  getVolume: () => number,
-  onExported?: (format: AudioFormat) => void
-) {
+export function useAudioPlayer(getVolume: () => number) {
   const [state, setState] = useState<AudioPlayerState>({
     isPlaying: false,
     isPaused: false,
@@ -98,13 +94,6 @@ export function useAudioPlayer(
   // generation finishes (see download() / onStreamComplete).
   const pendingExportRef = useRef<AudioFormat | null>(null);
   const exportAudioRef = useRef<(format: AudioFormat) => void>(() => {});
-
-  // Keep the "export finished" callback in a ref so exportAudio (a stable
-  // useCallback) always calls the latest one without re-subscribing.
-  const onExportedRef = useRef(onExported);
-  useEffect(() => {
-    onExportedRef.current = onExported;
-  }, [onExported]);
 
   const stopScheduledSources = useCallback(() => {
     scheduledSourcesRef.current.forEach((s) => {
@@ -305,23 +294,12 @@ export function useAudioPlayer(
           }
         } else {
           // Pause
-          const now = audioCtxRef.current.currentTime;
-          const elapsed = Math.max(0, now - playbackStartTimeRef.current);
-          const duration = scheduledEndTimeRef.current - playbackStartTimeRef.current;
-          const wasCached =
-            cachedKeyRef.current === `${text}|${voice}|${language}` && allChunksReceivedRef.current;
           audioCtxRef.current.suspend();
           if (progressTimerRef.current) {
             clearTimeout(progressTimerRef.current);
             progressTimerRef.current = null;
           }
           setState((s) => ({ ...s, isPaused: true, info: "Paused" }));
-          track("quick_speak_paused", {
-            ...(duration > 0
-              ? { progress_pct: Math.min(100, Math.max(0, (elapsed / duration) * 100)) }
-              : {}),
-            was_cached: wasCached,
-          });
           return;
         }
       }
@@ -624,9 +602,6 @@ export function useAudioPlayer(
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-
-      track("audio_downloaded", { duration_seconds: renderedBuffer.duration, format });
-      onExportedRef.current?.(format);
     });
   }, []);
 

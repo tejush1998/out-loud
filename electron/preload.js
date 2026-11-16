@@ -69,21 +69,6 @@ contextBridge.exposeInMainWorld("electronAPI", {
         ipcRenderer.on("settings:updated", handler);
         return () => ipcRenderer.removeListener("settings:updated", handler);
     },
-    // ---- Update notice ----
-    // Get the current available-update info, or null when up to date.
-    getUpdate: async () => {
-        return await ipcRenderer.invoke("update:get");
-    },
-    // Listen for update info pushed by the main process after a check.
-    onUpdateAvailable: (callback) => {
-        const handler = (_event, update) => callback(update);
-        ipcRenderer.on("update:available", handler);
-        return () => ipcRenderer.removeListener("update:available", handler);
-    },
-    // Skip an update version; resolves to the refreshed update info (or null).
-    skipVersion: async (version) => {
-        return await ipcRenderer.invoke("update:skip", version);
-    },
     // Text captured by the macOS "Read out loud" Service, to be spoken in the
     // UI. Payload: { text, source }.
     onExternalSpeak: (callback) => {
@@ -94,12 +79,6 @@ contextBridge.exposeInMainWorld("electronAPI", {
     // Open an https link in the default browser.
     openExternal: (url) => {
         ipcRenderer.send("app:open-external", url);
-    },
-    // Fire-and-forget anonymous usage event. The main process attaches all
-    // identity/context (install id, session, version) and strips anything that
-    // isn't shape-only — pass metadata only, never text/content.
-    track: (name, properties) => {
-        ipcRenderer.send("telemetry:event", { name, properties });
     },
     // Toggle the sidebar; grows/shrinks the window width by ~20%.
     setSidebar: (open) => {

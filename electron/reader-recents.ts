@@ -7,7 +7,7 @@ import * as fs from "fs";
 //            its text into the editor. Never stores the document's text here.
 //   - text:  a "session" — a pasted/typed text the user listened to. The full
 //            text IS stored (LOCAL ONLY) so it can be reloaded into the editor.
-//            This file never leaves the machine and is never sent to telemetry.
+//            This file never leaves the machine.
 export interface RecentFile {
   kind: "file";
   path: string;

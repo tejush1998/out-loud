@@ -8,9 +8,7 @@ import * as fs from "fs";
 import * as http from "http";
 import { fileURLToPath } from "url";
 import WordExtractor from "word-extractor";
-import { startUpdateChecks, stopUpdateChecks, getUpdate, skipVersion } from "./update-check.js";
 import { getRecents, putRecent, removeRecent } from "./reader-recents.js";
-import { initTelemetry, track, trackFromRenderer, trackSessionStart, shutdownTelemetry, lengthBucket, getUserIdentity, setUserIdentity, } from "./telemetry.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 // ---- Crash diagnostics: set up before ANY other startup work ----------------
@@ -70,28 +68,6 @@ const pendingRequests = new Map();
 let isAppQuitting = false;
 // The in-flight quick-speak generation id (for buffer-target / cancel / quit).
 let activeQuickSpeakRequest = null;
-// Per-session usage counters, summarised into the session_ended event.
-let ttsRequestsThisSession = 0;
-let docsOpenedThisSession = 0;
-// Distinct document paths opened this session, so docsOpenedThisSession counts
-// distinct documents rather than every resume / re-read of the same file.
-const openedPathsThisSession = new Set();
-// Map a worker error into a coarse category WITHOUT ever forwarding the raw
-// message (which can contain file paths or content). Best-effort keyword match.
-function ttsErrorCategory(message) {
-    const m = (message || "").toLowerCase();
-    if (m.includes("model"))
-        return "model_load";
-    if (m.includes("voice"))
-        return "voice_load";
-    if (m.includes("phonem") || m.includes("espeak"))
-        return "phonemize";
-    if (m.includes("wav") || m.includes("mp3") || m.includes("ffmpeg") || m.includes("encod"))
-        return "encoding";
-    if (m.includes("onnx") || m.includes("session") || m.includes("infer"))
-        return "inference";
-    return "other";
-}
 // Reader: in-flight windowed-generation requests (separate from quick-speak's
 // pendingRequests). Chunks/unitDone/complete are forwarded straight to the
 // renderer, keyed by requestId; the renderer's engine matches them up.
@@ -366,13 +342,6 @@ function createTTSWorker() {
         if (type === "error") {
             const { stack, platform, arch } = message;
             console.error("[Worker] TTS error:", error, stack ? `\n  stack: ${stack}` : "", platform ? `\n  platform: ${platform}/${arch}` : "");
-            // Category + platform only — never the raw message/stack/paths.
-            track("tts_error", {
-                error_category: ttsErrorCategory(error),
-                mode: readerRequests.has(requestId) ? "reader" : "quick_speak",
-                platform: platform || process.platform,
-                arch: arch || process.arch,
-            });
             // Reader-side failure → notify the renderer's engine.
             if (readerRequests.has(requestId)) {
                 readerRequests.delete(requestId);
@@ -618,12 +587,6 @@ function createExtensionServer() {
                     const { voice, input, speed } = params;
                     const lang = getVoiceLang(voice);
                     console.log("[HTTP] Streaming request:", { voice, lang, textLength: input?.length });
-                    track("extension_api_request", {
-                        endpoint: "stream",
-                        voice_id: voice,
-                        text_length_bucket: lengthBucket(typeof input === "string" ? input.length : 0),
-                        format: "wav",
-                    });
                     res.writeHead(200, {
                         "Content-Type": "application/octet-stream",
                         "Transfer-Encoding": "chunked",
@@ -672,12 +635,6 @@ function createExtensionServer() {
                     const { voice, input, speed, response_format } = params;
                     const lang = getVoiceLang(voice);
                     console.log("[HTTP] Blocking request:", { voice, lang, textLength: input?.length });
-                    track("extension_api_request", {
-                        endpoint: "blocking",
-                        voice_id: voice,
-                        text_length_bucket: lengthBucket(typeof input === "string" ? input.length : 0),
-                        format: response_format === "mp3" ? "mp3" : "wav",
-                    });
                     // Collect all chunks
                     const chunks = [];
                     await generateTTS({
@@ -730,10 +687,6 @@ function createExtensionServer() {
                     res.end(JSON.stringify({ error: "no text" }));
                     return;
                 }
-                track("extension_api_request", {
-                    endpoint: "speak",
-                    text_length_bucket: lengthBucket(text.length),
-                });
                 // Play on this device, even if the window is hidden in the tray.
                 mainWindow?.webContents.send("external:speak", { text, source: "service" });
                 res.writeHead(200, { "Content-Type": "application/json" });
@@ -766,39 +719,16 @@ ipcMain.handle("tts:voices", async () => {
 ipcMain.handle("settings:get", async () => {
     return getSharedSettings();
 });
-// Optional, user-supplied identity (name + email) for PostHog. Get returns the
-// stored values; set persists + pushes them to the person record and returns
-// the normalised result so the UI can reflect what was actually saved.
-ipcMain.handle("identity:get", async () => getUserIdentity());
-ipcMain.handle("identity:set", async (_event, input) => {
-    const saved = setUserIdentity(input || {});
-    track("identity_updated", { has_name: !!saved.name, has_email: !!saved.email });
-    return saved;
-});
 // Update shared settings from the renderer. We deliberately suppress the
 // settings:updated broadcast here — the renderer already has the new state
 // (it called us with it) and a broadcast would race with later keystrokes.
 ipcMain.handle("settings:update", async (_event, updates) => {
-    // settings_changed captures discrete setting toggles that DON'T already have a
-    // dedicated event. We exclude:
-    //   - text:            user content (never sent),
-    //   - voice/language:  each has its own renderer event (avoid double-counting),
-    //   - volume:          a continuous slider that fires per drag-tick (noise).
-    // The renderer sends the full settings object on every change, so we diff
-    // against the current values to report only the key(s) that actually changed.
-    const SKIP = new Set(["text", "voice", "language", "volume"]);
-    const current = sharedSettings;
-    const next = (updates || {});
-    const changedKeys = Object.keys(next).filter((k) => !SKIP.has(k) && next[k] !== current[k]);
-    if (changedKeys.length > 0)
-        track("settings_changed", { changed_keys: changedKeys });
     return updateSharedSettings(updates, { broadcast: false });
 });
 // Start streaming TTS generation
 ipcMain.handle("tts:stream:start", async (_event, params) => {
     const { voice, text, speed, requestId, initialTarget } = params;
     const lang = getVoiceLang(voice);
-    const startedAt = Date.now();
     console.log("[TTS] Streaming request:", { voice, lang, textLength: text.length });
     // Track the active quick-speak request so it can be cancelled on quit.
     if (typeof requestId === "string")
@@ -838,14 +768,6 @@ ipcMain.handle("tts:stream:start", async (_event, params) => {
             return "cancelled";
         // Send completion signal
         mainWindow?.webContents.send("tts:complete");
-        ttsRequestsThisSession += 1;
-        track("tts_synthesis_completed", {
-            mode: "quick_speak",
-            duration_ms: Date.now() - startedAt,
-            text_length_bucket: lengthBucket(typeof text === "string" ? text.length : 0),
-            voice_id: voice,
-            language: lang,
-        });
         return "ok";
     }
     catch (error) {
@@ -912,12 +834,7 @@ ipcMain.handle("reader:extractDoc", async (_event, bytes) => {
 // Re-read a file by path (recents / resume).
 ipcMain.handle("reader:readFile", async (_event, filePath) => {
     try {
-        const file = readFileForReader(filePath);
-        if (!openedPathsThisSession.has(filePath)) {
-            openedPathsThisSession.add(filePath);
-            docsOpenedThisSession += 1;
-        }
-        return file;
+        return readFileForReader(filePath);
     }
     catch (err) {
         return { error: err instanceof Error ? err.message : String(err) };
@@ -959,7 +876,6 @@ ipcMain.on("tts:cancel", (_event, requestId) => {
 });
 // Toggle the sidebar: grows/shrinks the window width by ~20%.
 ipcMain.handle("app:setSidebar", async (_event, open) => {
-    track("sidebar_toggled", { open: !!open });
     setSidebarWindow(open);
 });
 // Recents (sidebar): files + text "sessions". Text is stored locally only.
@@ -987,42 +903,12 @@ ipcMain.on("tray:playing", (_event, playing) => {
         stopTrayAnimation();
     }
 });
-// ---- Update notice (GitHub latest release vs running version) ----
-// Current available-update info, or null when up to date.
-ipcMain.handle("update:get", async () => getUpdate());
-// Skip an update version; the banner stays hidden until something newer ships.
-ipcMain.handle("update:skip", async (_event, version) => {
-    track("update_skipped", { skipped_version: version, current_version: app.getVersion() });
-    return skipVersion(version);
-});
-// Open an external https link in the default browser (download link, release
-// page). Validated to http(s) so the renderer can't open arbitrary schemes.
+// Open an external https link in the default browser (About/Help links).
+// Validated to http(s) so the renderer can't open arbitrary schemes.
 ipcMain.on("app:open-external", (_event, url) => {
     if (typeof url === "string" && /^https?:\/\//i.test(url)) {
-        // Record only the destination domain + a coarse link type — never the full
-        // URL (which can carry path/query identifiers).
-        try {
-            const host = new URL(url).hostname.replace(/^www\./, "");
-            const linkType = /github\.com/.test(host)
-                ? "github"
-                : /buymeacoffee|ko-fi|patreon/.test(host)
-                    ? "donate"
-                    : /out-loud\.io/.test(host)
-                        ? "website"
-                        : "other";
-            track("external_link_clicked", { domain: host, link_type: linkType });
-        }
-        catch {
-            /* unparsable URL — skip telemetry, still open below */
-        }
         shell.openExternal(url);
     }
-});
-// Renderer-originated usage events. Fire-and-forget; the payload is untrusted —
-// telemetry.trackFromRenderer() strips identity/content and re-stamps trusted
-// context, so the renderer can neither spoof identity nor smuggle content.
-ipcMain.on("telemetry:event", (_event, payload) => {
-    trackFromRenderer(payload?.name, payload?.properties);
 });
 // Handle quit request
 ipcMain.on("app:quit", () => {
@@ -1048,10 +934,6 @@ app.on("render-process-gone", (_event, _webContents, details) => {
     logLine("main:fatal", `render-process-gone reason=${details.reason} exitCode=${details.exitCode}`);
 });
 app.whenReady().then(() => {
-    // Init telemetry first so app_launched and early events are captured. No-op
-    // when not configured / disabled; dev builds send too, tagged is_dev.
-    initTelemetry(isDev);
-    trackSessionStart();
     createTTSWorker();
     // The browser-extension bridge listens for incoming localhost connections,
     // which requires the com.apple.security.network.server sandbox entitlement.
@@ -1063,7 +945,6 @@ app.whenReady().then(() => {
     createAppMenu();
     createTray();
     createWindow();
-    startUpdateChecks(() => mainWindow);
     // macOS only: install the "Read out loud" right-click Services entry, which
     // pipes the selection to the local /api/v1/speak endpoint. Not available in
     // MAS builds (no localhost server there).
@@ -1082,12 +963,10 @@ app.whenReady().then(() => {
 app.on("window-all-closed", () => {
     // Don't quit - keep running in tray
 });
-// Guards against a second before-quit re-entering teardown (e.g. the user
-// clicking Quit again during the brief telemetry-flush window before app.exit).
+// Guards against a second before-quit re-entering teardown.
 let quitCleanupDone = false;
 app.on("before-quit", (event) => {
-    // A second before-quit (e.g. the user clicking Quit again during the brief
-    // telemetry-flush window) just blocks the default quit and lets the in-flight
+    // A second before-quit just blocks the default quit and lets the in-flight
     // hard exit complete.
     if (quitCleanupDone) {
         event.preventDefault();
@@ -1106,7 +985,6 @@ app.on("before-quit", (event) => {
     // release (audio is streamed over IPC, never written to disk by the worker).
     event.preventDefault();
     isAppQuitting = true;
-    stopUpdateChecks();
     stopTrayAnimation();
     if (httpServer) {
         httpServer.close();
@@ -1123,12 +1001,6 @@ app.on("before-quit", (event) => {
         pending.reject(new Error("App is shutting down"));
     }
     pendingRequests.clear();
-    // Give telemetry a brief, bounded window to flush session_ended (it persists
-    // to disk first, so anything unsent is delivered on the next launch), then
-    // hard-exit. shutdownTelemetry always resolves, so quit never hangs.
-    shutdownTelemetry({
-        tts_requests: ttsRequestsThisSession,
-        docs_opened: docsOpenedThisSession,
-    }).finally(() => app.exit(0));
+    app.exit(0);
 });
 //# sourceMappingURL=main.js.map

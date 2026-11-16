@@ -17,7 +17,7 @@
       <string>8Y2UTZ2NBZ.io.out-loud.outloud</string>
     </array>
 
-    <!-- Outgoing connections only (telemetry, update checks). The local
+    <!-- Outgoing connections only. The local
          extension HTTP server (which would need network.server) is disabled in
          the Mac App Store build per guideline 2.4.5(i). -->
     <key>com.apple.security.network.client</key>

@@ -6,19 +6,6 @@ interface SharedSettings {
   highlightChunk: boolean;
 }
 
-interface UpdateInfo {
-  available: boolean;
-  latest: string;
-  notesUrl: string;
-  downloadUrl: string;
-  highlights: string[];
-}
-
-interface UserIdentity {
-  name: string | null;
-  email: string | null;
-}
-
 interface ElectronAPI {
   getVoices: () => Promise<Array<{ id: string; name: string; lang: string }>>;
   generateStreamingTTS: (params: {
@@ -48,14 +35,8 @@ interface ElectronAPI {
   getSettings: () => Promise<SharedSettings>;
   updateSettings: (updates: Partial<SharedSettings>) => Promise<SharedSettings>;
   onSettingsUpdated: (callback: (settings: SharedSettings) => void) => () => void;
-  getIdentity: () => Promise<UserIdentity>;
-  setIdentity: (identity: { name: string; email: string }) => Promise<UserIdentity>;
-  getUpdate: () => Promise<UpdateInfo | null>;
-  onUpdateAvailable: (callback: (update: UpdateInfo | null) => void) => () => void;
-  skipVersion: (version: string) => Promise<UpdateInfo | null>;
   onExternalSpeak: (callback: (payload: { text: string; source: string }) => void) => () => void;
   openExternal: (url: string) => void;
-  track: (name: string, properties?: Record<string, unknown>) => void;
   setSidebar: (open: boolean) => Promise<void>;
   reader: ReaderApi;
   isElectron: boolean;

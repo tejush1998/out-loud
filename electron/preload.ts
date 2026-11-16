@@ -91,25 +91,6 @@ contextBridge.exposeInMainWorld("electronAPI", {
     return () => ipcRenderer.removeListener("settings:updated", handler);
   },
 
-  // ---- Update notice ----
-
-  // Get the current available-update info, or null when up to date.
-  getUpdate: async (): Promise<UpdateInfo | null> => {
-    return await ipcRenderer.invoke("update:get");
-  },
-
-  // Listen for update info pushed by the main process after a check.
-  onUpdateAvailable: (callback: (update: UpdateInfo | null) => void) => {
-    const handler = (_event: any, update: UpdateInfo | null) => callback(update);
-    ipcRenderer.on("update:available", handler);
-    return () => ipcRenderer.removeListener("update:available", handler);
-  },
-
-  // Skip an update version; resolves to the refreshed update info (or null).
-  skipVersion: async (version: string): Promise<UpdateInfo | null> => {
-    return await ipcRenderer.invoke("update:skip", version);
-  },
-
   // Text captured by the macOS "Read out loud" Service, to be spoken in the
   // UI. Payload: { text, source }.
   onExternalSpeak: (callback: (payload: { text: string; source: string }) => void) => {
@@ -121,13 +102,6 @@ contextBridge.exposeInMainWorld("electronAPI", {
   // Open an https link in the default browser.
   openExternal: (url: string) => {
     ipcRenderer.send("app:open-external", url);
-  },
-
-  // Fire-and-forget anonymous usage event. The main process attaches all
-  // identity/context (install id, session, version) and strips anything that
-  // isn't shape-only — pass metadata only, never text/content.
-  track: (name: string, properties?: Record<string, unknown>) => {
-    ipcRenderer.send("telemetry:event", { name, properties });
   },
 
   // Toggle the sidebar; grows/shrinks the window width by ~20%.
@@ -195,15 +169,6 @@ interface SharedSettings {
   highlightChunk: boolean;
 }
 
-// Update info (mirrors electron/update-check.ts)
-interface UpdateInfo {
-  available: boolean;
-  latest: string;
-  notesUrl: string;
-  downloadUrl: string;
-  highlights: string[];
-}
-
 // TypeScript declaration for the exposed API
 declare global {
   interface Window {
@@ -236,14 +201,10 @@ declare global {
       getSettings: () => Promise<SharedSettings>;
       updateSettings: (updates: Partial<SharedSettings>) => Promise<SharedSettings>;
       onSettingsUpdated: (callback: (settings: SharedSettings) => void) => () => void;
-      getUpdate: () => Promise<UpdateInfo | null>;
-      onUpdateAvailable: (callback: (update: UpdateInfo | null) => void) => () => void;
-      skipVersion: (version: string) => Promise<UpdateInfo | null>;
       onExternalSpeak: (
         callback: (payload: { text: string; source: string }) => void
       ) => () => void;
       openExternal: (url: string) => void;
-      track: (name: string, properties?: Record<string, unknown>) => void;
       setSidebar: (open: boolean) => Promise<void>;
       isElectron: boolean;
       platform: string;

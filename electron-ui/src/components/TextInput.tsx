@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef } from "react";
-import { track } from "../lib/analytics";
 
 // Pause tags the worker turns into silence (mirrors normalizePauseTags in
 // tts-worker.ts): [1s] / [500ms] / <pause=1s> / <break time="1s"/>.
@@ -211,10 +210,7 @@ export function TextInput({
         {!value && !disabled && exampleText && (
           <button
             type="button"
-            onClick={() => {
-              track("example_text_loaded");
-              onChange(exampleText);
-            }}
+            onClick={() => onChange(exampleText)}
             className="absolute bottom-3 right-3 cursor-pointer rounded-md border border-gray-700/60 bg-gray-900/70 px-2 py-1 text-[11px] text-gray-400 transition-colors hover:border-gray-600 hover:text-gray-200"
           >
             Load example

@@ -74,39 +74,11 @@ contextBridge.exposeInMainWorld("electronAPI", {
     return await ipcRenderer.invoke("settings:update", updates);
   },
 
-  // Optional user identity (name + email) for analytics. Both calls resolve to
-  // the normalised { name, email } the main process stored.
-  getIdentity: async () => {
-    return await ipcRenderer.invoke("identity:get");
-  },
-  setIdentity: async (identity) => {
-    return await ipcRenderer.invoke("identity:set", identity);
-  },
-
   // Listen for settings updates from other sources (e.g., extension)
   onSettingsUpdated: (callback) => {
     const handler = (_event, settings) => callback(settings);
     ipcRenderer.on("settings:updated", handler);
     return () => ipcRenderer.removeListener("settings:updated", handler);
-  },
-
-  // ---- Update notice ----
-
-  // Get the current available-update info, or null when up to date.
-  getUpdate: async () => {
-    return await ipcRenderer.invoke("update:get");
-  },
-
-  // Listen for update info pushed by the main process after a check.
-  onUpdateAvailable: (callback) => {
-    const handler = (_event, update) => callback(update);
-    ipcRenderer.on("update:available", handler);
-    return () => ipcRenderer.removeListener("update:available", handler);
-  },
-
-  // Skip an update version; resolves to the refreshed update info (or null).
-  skipVersion: async (version) => {
-    return await ipcRenderer.invoke("update:skip", version);
   },
 
   // Text captured by the macOS "Read out loud" Service, to be spoken in the
@@ -120,13 +92,6 @@ contextBridge.exposeInMainWorld("electronAPI", {
   // Open an https link in the default browser.
   openExternal: (url) => {
     ipcRenderer.send("app:open-external", url);
-  },
-
-  // Fire-and-forget anonymous usage event. The main process attaches all
-  // identity/context and strips anything that isn't shape-only — pass metadata
-  // only, never text/content.
-  track: (name, properties) => {
-    ipcRenderer.send("telemetry:event", { name, properties });
   },
 
   // Toggle the sidebar; grows/shrinks the window width by ~20%.

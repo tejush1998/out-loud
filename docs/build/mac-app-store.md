@@ -87,7 +87,7 @@ Defined in [`build-resources/entitlements.mas.plist`](../../build-resources/enti
 | Entitlement                                              | Purpose                                              |
 | -------------------------------------------------------- | ---------------------------------------------------- |
 | `com.apple.security.app-sandbox`                         | Required for MAS                                     |
-| `com.apple.security.network.client`                      | Outgoing connections only (telemetry, update checks) |
+| `com.apple.security.network.client`                      | Outgoing connections only                            |
 | `com.apple.security.files.user-selected.read-write`      | Save audio exports via the native Save panel         |
 | `com.apple.security.cs.allow-jit`                        | ONNX runtime                                         |
 | `com.apple.security.cs.allow-unsigned-executable-memory` | ONNX runtime                                         |

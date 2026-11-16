@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { NormalizedDoc } from "../reader/types";
 import { parseDocument } from "../reader/parseDocument";
-import { detectFormat, stripExt } from "../reader/parsers/shared";
-import { track, countBucket } from "../lib/analytics";
+import { stripExt } from "../reader/parsers/shared";
 
 // Stable identity for a recent entry (mirrors keyOf in electron/reader-recents.ts).
 export function recentKey(e: RecentEntry): string {
@@ -23,8 +22,6 @@ function hasError(res: unknown): res is { error: string } {
   return !!res && typeof res === "object" && "error" in res;
 }
 
-type OpenSource = "dialog" | "drop" | "recents";
-
 /**
  * The unified "library": the sidebar's recents (opened files + listened text
  * sessions) plus the actions that load any of them into the editor as text.
@@ -43,15 +40,10 @@ export function useLibrary() {
     refresh();
   }, [refresh]);
 
-  // Parse bytes → text, record the file in recents (when it has a path), and
-  // emit the right open-telemetry. Returns the extracted text (or null on fail).
+  // Parse bytes → text and record the file in recents (when it has a path).
+  // Returns the extracted text (or null on fail).
   const loadBytes = useCallback(
-    async (
-      bytes: Uint8Array,
-      name: string,
-      sourcePath: string | undefined,
-      source: OpenSource
-    ): Promise<string | null> => {
+    async (bytes: Uint8Array, name: string, sourcePath?: string): Promise<string | null> => {
       setLoading(true);
       setError(null);
       try {
@@ -68,25 +60,9 @@ export function useLibrary() {
           });
           await refresh();
         }
-        if (source === "recents") {
-          track("book_from_recents_opened", {
-            format: doc.format,
-            resume_position_available: false,
-          });
-        } else {
-          track("book_opened", {
-            format: doc.format,
-            page_count_bucket: countBucket(doc.pages.length),
-            open_source: source,
-          });
-        }
         setLoading(false);
         return text;
       } catch (e) {
-        track("document_parse_error", {
-          error_type: e instanceof Error ? e.name : "parse_failed",
-          format: detectFormat(name, bytes),
-        });
         setError(e instanceof Error ? e.message : String(e));
         setLoading(false);
         return null;
@@ -106,7 +82,7 @@ export function useLibrary() {
       setError(res.error);
       return null;
     }
-    return loadBytes(new Uint8Array(res.bytes), res.name, res.path, "dialog");
+    return loadBytes(new Uint8Array(res.bytes), res.name, res.path);
   }, [loadBytes]);
 
   // Drag-and-drop: the File API gives bytes + name but no on-disk path, so a
@@ -115,7 +91,7 @@ export function useLibrary() {
   const openDroppedFile = useCallback(
     async (file: File): Promise<string | null> => {
       const buf = await file.arrayBuffer();
-      return loadBytes(new Uint8Array(buf), file.name, undefined, "drop");
+      return loadBytes(new Uint8Array(buf), file.name);
     },
     [loadBytes]
   );
@@ -130,7 +106,7 @@ export function useLibrary() {
         await refresh();
         return null;
       }
-      return loadBytes(new Uint8Array(res.bytes), res.name, res.path, "recents");
+      return loadBytes(new Uint8Array(res.bytes), res.name, res.path);
     },
     [loadBytes, refresh]
   );
