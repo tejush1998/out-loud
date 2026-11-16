@@ -771,9 +771,20 @@ function trimWaveform(waveform: Float32Array): Float32Array {
 
 // createWavBuffer, buildAtempoChain, modifyWavSpeed, wavToMp3 are imported from shared-audio.ts
 
+// Requests that arrive together while no session is loaded (two Plays, or the
+// session released while idle) must not each build one: the first would be
+// overwritten and never released. Chain them so the later call reuses it.
+let sessionQueue: Promise<unknown> = Promise.resolve();
+
+function ensureSession(model: string, acceleration: Acceleration): Promise<ort.InferenceSession> {
+  const next = sessionQueue.then(() => ensureSessionNow(model, acceleration));
+  sessionQueue = next.catch(() => {});
+  return next;
+}
+
 // Get or create the ONNX session, reusing the module-level cache (shared with
 // generateVoice) when the model matches.
-async function ensureSession(
+async function ensureSessionNow(
   model: string,
   acceleration: Acceleration
 ): Promise<ort.InferenceSession> {
