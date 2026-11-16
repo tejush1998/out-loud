@@ -153,6 +153,14 @@ let cachedSession = null;
 let cachedModelId = null;
 let cachedProvidersKey = null;
 let cachedEffective = [];
+// The last model + acceleration a generation asked for, so a generation that
+// was paused while the idle timer released the session can rebuild it.
+let lastSessionRequest = null;
+// Release the ONNX session after this long without inference. A loaded session
+// plus ORT's buffers holds ~300 MB, against ~135 MB for the rest of the app;
+// the cost is rebuilding it (~0.6 s) on the next Play.
+const IDLE_RELEASE_MS = 2 * 60_000;
+let idleReleaseTimer = null;
 // Provider lists that failed AT RUN TIME (not create) in this worker's
 // lifetime — e.g. DirectML initializes on the stock model but dies inside
 // session.run. Latched to CPU so we don't pay a failed run + session rebuild
@@ -166,6 +174,13 @@ const inFlightRuns = new Set();
 async function runInference(feeds) {
     if (isShuttingDown)
         throw new Error("Generation aborted");
+    cancelIdleRelease();
+    if (!cachedSession && lastSessionRequest) {
+        // Released by the idle timer while this generation was paused.
+        await ensureSession(lastSessionRequest.model, lastSessionRequest.acceleration);
+        if (isShuttingDown)
+            throw new Error("Generation aborted");
+    }
     if (!cachedSession)
         throw new Error("No ONNX session");
     let run = cachedSession.run(feeds);
@@ -192,6 +207,38 @@ async function runInference(feeds) {
     }
     finally {
         inFlightRuns.delete(run);
+        scheduleIdleRelease();
+    }
+}
+function cancelIdleRelease() {
+    if (idleReleaseTimer)
+        clearTimeout(idleReleaseTimer);
+    idleReleaseTimer = null;
+}
+function scheduleIdleRelease() {
+    cancelIdleRelease();
+    idleReleaseTimer = setTimeout(releaseIdleSession, IDLE_RELEASE_MS);
+}
+async function releaseIdleSession() {
+    idleReleaseTimer = null;
+    if (!cachedSession || isShuttingDown)
+        return;
+    if (inFlightRuns.size > 0) {
+        scheduleIdleRelease();
+        return;
+    }
+    // Clear the cache before awaiting so nothing starts a run on this session.
+    const session = cachedSession;
+    cachedSession = null;
+    cachedModelId = null;
+    cachedProvidersKey = null;
+    cachedEffective = [];
+    try {
+        await session.release();
+        console.log("[TTS Worker] Released idle ONNX session");
+    }
+    catch {
+        /* best effort */
     }
 }
 // Swap the cached session for a CPU-only one after a run-time provider
@@ -618,12 +665,15 @@ function trimWaveform(waveform) {
 // Get or create the ONNX session, reusing the module-level cache (shared with
 // generateVoice) when the model matches.
 async function ensureSession(model, acceleration) {
+    lastSessionRequest = { model, acceleration };
+    cancelIdleRelease();
     const requested = providersFor(acceleration);
     const key = requested.join(",");
     // A provider list that already failed at run time resolves straight to CPU.
     const effectiveRequested = runtimeFailedProviderKeys.has(key) ? ["cpu"] : requested;
     const effectiveKey = effectiveRequested.join(",");
     if (cachedSession && cachedModelId === model && cachedProvidersKey === effectiveKey) {
+        scheduleIdleRelease();
         return cachedSession;
     }
     const old = cachedSession;
@@ -645,6 +695,7 @@ async function ensureSession(model, acceleration) {
             /* best effort */
         }
     }
+    scheduleIdleRelease();
     return session;
 }
 function buildUnits(text) {
@@ -1051,6 +1102,7 @@ async function generateUnitsToStream(params, emit, isAborted) {
 // Cleanup function for graceful shutdown
 async function cleanup() {
     console.log("[Worker] Cleaning up...");
+    cancelIdleRelease();
     // Let in-flight inference settle before releasing the session (releasing
     // mid-run aborts the process with a native Napi::Error). isShuttingDown is
     // already set, so no NEW runs start; bound the wait in case a run hangs.
