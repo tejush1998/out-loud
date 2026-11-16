@@ -113,13 +113,15 @@ const GRAPH_OPTIMIZATION_LEVEL = process.arch === "x64" ? "basic" : "all";
 // already lets ORT partition unsupported ops to CPU; this catch handles the
 // harder case where the whole GPU EP fails to start. Returns the provider
 // list the session was ACTUALLY created with, so callers can report it.
-async function createSessionWithFallback(modelBuffer, providers) {
+// Takes the model's file path rather than its bytes: ORT reads the file
+// natively, so no JS copy of the 86 MB model lingers on the heap afterwards.
+async function createSessionWithFallback(modelPath, providers) {
     // Logged BEFORE the call, not after: this is the one native frame that can
     // abort the whole process, so if the log ends here we know exactly what was
     // being attempted and with which options.
     console.log(`[TTS Worker] Creating ONNX session: providers=[${providers.join(", ")}] graphOptimizationLevel=${GRAPH_OPTIMIZATION_LEVEL} arch=${process.arch}`);
     try {
-        const session = await ort.InferenceSession.create(Buffer.from(modelBuffer), {
+        const session = await ort.InferenceSession.create(modelPath, {
             executionProviders: providers,
             graphOptimizationLevel: GRAPH_OPTIMIZATION_LEVEL,
         });
@@ -131,7 +133,7 @@ async function createSessionWithFallback(modelBuffer, providers) {
             throw err; // already CPU-only — nothing to fall back to
         console.warn(`[TTS Worker] EP [${providers.join(", ")}] failed (${err instanceof Error ? err.message : String(err)}); falling back to CPU`);
         console.log(`[TTS Worker] Creating ONNX session: providers=[cpu] graphOptimizationLevel=${GRAPH_OPTIMIZATION_LEVEL}`);
-        const session = await ort.InferenceSession.create(Buffer.from(modelBuffer), {
+        const session = await ort.InferenceSession.create(modelPath, {
             executionProviders: ["cpu"],
             graphOptimizationLevel: GRAPH_OPTIMIZATION_LEVEL,
         });
@@ -151,6 +153,14 @@ let cachedSession = null;
 let cachedModelId = null;
 let cachedProvidersKey = null;
 let cachedEffective = [];
+// The last model + acceleration a generation asked for, so a generation that
+// was paused while the idle timer released the session can rebuild it.
+let lastSessionRequest = null;
+// Release the ONNX session after this long without inference. A loaded session
+// plus ORT's buffers holds ~300 MB, against ~135 MB for the rest of the app;
+// the cost is rebuilding it (~0.6 s) on the next Play.
+const IDLE_RELEASE_MS = 2 * 60_000;
+let idleReleaseTimer = null;
 // Provider lists that failed AT RUN TIME (not create) in this worker's
 // lifetime — e.g. DirectML initializes on the stock model but dies inside
 // session.run. Latched to CPU so we don't pay a failed run + session rebuild
@@ -164,6 +174,13 @@ const inFlightRuns = new Set();
 async function runInference(feeds) {
     if (isShuttingDown)
         throw new Error("Generation aborted");
+    cancelIdleRelease();
+    if (!cachedSession && lastSessionRequest) {
+        // Released by the idle timer while this generation was paused.
+        await ensureSession(lastSessionRequest.model, lastSessionRequest.acceleration);
+        if (isShuttingDown)
+            throw new Error("Generation aborted");
+    }
     if (!cachedSession)
         throw new Error("No ONNX session");
     let run = cachedSession.run(feeds);
@@ -190,6 +207,38 @@ async function runInference(feeds) {
     }
     finally {
         inFlightRuns.delete(run);
+        scheduleIdleRelease();
+    }
+}
+function cancelIdleRelease() {
+    if (idleReleaseTimer)
+        clearTimeout(idleReleaseTimer);
+    idleReleaseTimer = null;
+}
+function scheduleIdleRelease() {
+    cancelIdleRelease();
+    idleReleaseTimer = setTimeout(releaseIdleSession, IDLE_RELEASE_MS);
+}
+async function releaseIdleSession() {
+    idleReleaseTimer = null;
+    if (!cachedSession || isShuttingDown)
+        return;
+    if (inFlightRuns.size > 0) {
+        scheduleIdleRelease();
+        return;
+    }
+    // Clear the cache before awaiting so nothing starts a run on this session.
+    const session = cachedSession;
+    cachedSession = null;
+    cachedModelId = null;
+    cachedProvidersKey = null;
+    cachedEffective = [];
+    try {
+        await session.release();
+        console.log("[TTS Worker] Released idle ONNX session");
+    }
+    catch {
+        /* best effort */
     }
 }
 // Swap the cached session for a CPU-only one after a run-time provider
@@ -201,8 +250,9 @@ async function rebuildSessionCpuOnly() {
     if (cachedProvidersKey)
         runtimeFailedProviderKeys.add(cachedProvidersKey);
     const old = cachedSession;
-    const modelBuffer = await getModel(cachedModelId);
-    const { session, effective } = await createSessionWithFallback(modelBuffer, ["cpu"]);
+    const { session, effective } = await createSessionWithFallback(getModelPath(cachedModelId), [
+        "cpu",
+    ]);
     cachedSession = session;
     cachedProvidersKey = "cpu";
     cachedEffective = effective;
@@ -360,12 +410,9 @@ function tokenize(phonemes) {
     const fallback_char = 16;
     return [...phonemes].map((char) => vocab[char] || fallback_char);
 }
-async function getModel(_id) {
+function getModelPath(_id) {
     // Only model_q8f16 is embedded
-    const modelPath = path.join(MODELS_DIR, "model_q8f16.onnx");
-    const data = await fs.readFile(modelPath);
-    console.log("Loaded embedded model:", modelPath);
-    return new Uint8Array(data).buffer;
+    return path.join(MODELS_DIR, "model_q8f16.onnx");
 }
 async function getVoiceFile(id) {
     const voicePath = path.join(MODELS_DIR, `${id}.bin`);
@@ -615,20 +662,31 @@ function trimWaveform(waveform) {
     return waveform.slice(startSample, endSample);
 }
 // createWavBuffer, buildAtempoChain, modifyWavSpeed, wavToMp3 are imported from shared-audio.ts
+// Requests that arrive together while no session is loaded (two Plays, or the
+// session released while idle) must not each build one: the first would be
+// overwritten and never released. Chain them so the later call reuses it.
+let sessionQueue = Promise.resolve();
+function ensureSession(model, acceleration) {
+    const next = sessionQueue.then(() => ensureSessionNow(model, acceleration));
+    sessionQueue = next.catch(() => { });
+    return next;
+}
 // Get or create the ONNX session, reusing the module-level cache (shared with
 // generateVoice) when the model matches.
-async function ensureSession(model, acceleration) {
+async function ensureSessionNow(model, acceleration) {
+    lastSessionRequest = { model, acceleration };
+    cancelIdleRelease();
     const requested = providersFor(acceleration);
     const key = requested.join(",");
     // A provider list that already failed at run time resolves straight to CPU.
     const effectiveRequested = runtimeFailedProviderKeys.has(key) ? ["cpu"] : requested;
     const effectiveKey = effectiveRequested.join(",");
     if (cachedSession && cachedModelId === model && cachedProvidersKey === effectiveKey) {
+        scheduleIdleRelease();
         return cachedSession;
     }
     const old = cachedSession;
-    const modelBuffer = await getModel(model);
-    const { session, effective } = await createSessionWithFallback(modelBuffer, effectiveRequested);
+    const { session, effective } = await createSessionWithFallback(getModelPath(model), effectiveRequested);
     cachedSession = session;
     cachedModelId = model;
     cachedProvidersKey = effectiveKey;
@@ -646,6 +704,7 @@ async function ensureSession(model, acceleration) {
             /* best effort */
         }
     }
+    scheduleIdleRelease();
     return session;
 }
 function buildUnits(text) {
@@ -1052,6 +1111,7 @@ async function generateUnitsToStream(params, emit, isAborted) {
 // Cleanup function for graceful shutdown
 async function cleanup() {
     console.log("[Worker] Cleaning up...");
+    cancelIdleRelease();
     // Let in-flight inference settle before releasing the session (releasing
     // mid-run aborts the process with a native Napi::Error). isShuttingDown is
     // already set, so no NEW runs start; bound the wait in case a run hangs.

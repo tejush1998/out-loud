@@ -399,15 +399,6 @@ function createTTSWorker() {
         console.error("[Worker] Exited with code:", code);
     });
 }
-async function preloadModel() {
-    if (ttsWorker) {
-        console.log("[Main] Requesting model preload...");
-        ttsWorker.postMessage({
-            type: "preload",
-            data: { model: "model_q8f16" },
-        });
-    }
-}
 function generateTTS(params, onChunk, requestId) {
     return new Promise((resolve, reject) => {
         if (!ttsWorker) {
@@ -1072,7 +1063,6 @@ app.whenReady().then(() => {
     createAppMenu();
     createTray();
     createWindow();
-    preloadModel();
     startUpdateChecks(() => mainWindow);
     // macOS only: install the "Read out loud" right-click Services entry, which
     // pipes the selection to the local /api/v1/speak endpoint. Not available in

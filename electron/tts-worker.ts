@@ -125,8 +125,10 @@ const GRAPH_OPTIMIZATION_LEVEL: NonNullable<
 // already lets ORT partition unsupported ops to CPU; this catch handles the
 // harder case where the whole GPU EP fails to start. Returns the provider
 // list the session was ACTUALLY created with, so callers can report it.
+// Takes the model's file path rather than its bytes: ORT reads the file
+// natively, so no JS copy of the 86 MB model lingers on the heap afterwards.
 async function createSessionWithFallback(
-  modelBuffer: ArrayBuffer | Uint8Array,
+  modelPath: string,
   providers: string[]
 ): Promise<{ session: ort.InferenceSession; effective: string[] }> {
   // Logged BEFORE the call, not after: this is the one native frame that can
@@ -138,7 +140,7 @@ async function createSessionWithFallback(
     )}] graphOptimizationLevel=${GRAPH_OPTIMIZATION_LEVEL} arch=${process.arch}`
   );
   try {
-    const session = await ort.InferenceSession.create(Buffer.from(modelBuffer), {
+    const session = await ort.InferenceSession.create(modelPath, {
       executionProviders: providers as ort.InferenceSession.ExecutionProviderConfig[],
       graphOptimizationLevel: GRAPH_OPTIMIZATION_LEVEL,
     });
@@ -154,7 +156,7 @@ async function createSessionWithFallback(
     console.log(
       `[TTS Worker] Creating ONNX session: providers=[cpu] graphOptimizationLevel=${GRAPH_OPTIMIZATION_LEVEL}`
     );
-    const session = await ort.InferenceSession.create(Buffer.from(modelBuffer), {
+    const session = await ort.InferenceSession.create(modelPath, {
       executionProviders: ["cpu"] as ort.InferenceSession.ExecutionProviderConfig[],
       graphOptimizationLevel: GRAPH_OPTIMIZATION_LEVEL,
     });
@@ -179,6 +181,16 @@ let cachedModelId: string | null = null;
 let cachedProvidersKey: string | null = null;
 let cachedEffective: string[] = [];
 
+// The last model + acceleration a generation asked for, so a generation that
+// was paused while the idle timer released the session can rebuild it.
+let lastSessionRequest: { model: string; acceleration: Acceleration } | null = null;
+
+// Release the ONNX session after this long without inference. A loaded session
+// plus ORT's buffers holds ~300 MB, against ~135 MB for the rest of the app;
+// the cost is rebuilding it (~0.6 s) on the next Play.
+const IDLE_RELEASE_MS = 2 * 60_000;
+let idleReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+
 // Provider lists that failed AT RUN TIME (not create) in this worker's
 // lifetime — e.g. DirectML initializes on the stock model but dies inside
 // session.run. Latched to CPU so we don't pay a failed run + session rebuild
@@ -195,6 +207,12 @@ async function runInference(
   feeds: Record<string, ort.Tensor>
 ): Promise<ort.InferenceSession.OnnxValueMapType> {
   if (isShuttingDown) throw new Error("Generation aborted");
+  cancelIdleRelease();
+  if (!cachedSession && lastSessionRequest) {
+    // Released by the idle timer while this generation was paused.
+    await ensureSession(lastSessionRequest.model, lastSessionRequest.acceleration);
+    if (isShuttingDown) throw new Error("Generation aborted");
+  }
   if (!cachedSession) throw new Error("No ONNX session");
   let run = cachedSession.run(feeds);
   inFlightRuns.add(run);
@@ -221,6 +239,38 @@ async function runInference(
     }
   } finally {
     inFlightRuns.delete(run);
+    scheduleIdleRelease();
+  }
+}
+
+function cancelIdleRelease(): void {
+  if (idleReleaseTimer) clearTimeout(idleReleaseTimer);
+  idleReleaseTimer = null;
+}
+
+function scheduleIdleRelease(): void {
+  cancelIdleRelease();
+  idleReleaseTimer = setTimeout(releaseIdleSession, IDLE_RELEASE_MS);
+}
+
+async function releaseIdleSession(): Promise<void> {
+  idleReleaseTimer = null;
+  if (!cachedSession || isShuttingDown) return;
+  if (inFlightRuns.size > 0) {
+    scheduleIdleRelease();
+    return;
+  }
+  // Clear the cache before awaiting so nothing starts a run on this session.
+  const session = cachedSession;
+  cachedSession = null;
+  cachedModelId = null;
+  cachedProvidersKey = null;
+  cachedEffective = [];
+  try {
+    await session.release();
+    console.log("[TTS Worker] Released idle ONNX session");
+  } catch {
+    /* best effort */
   }
 }
 
@@ -231,8 +281,9 @@ async function rebuildSessionCpuOnly(): Promise<void> {
   if (!cachedModelId) throw new Error("No model to rebuild");
   if (cachedProvidersKey) runtimeFailedProviderKeys.add(cachedProvidersKey);
   const old = cachedSession;
-  const modelBuffer = await getModel(cachedModelId);
-  const { session, effective } = await createSessionWithFallback(modelBuffer, ["cpu"]);
+  const { session, effective } = await createSessionWithFallback(getModelPath(cachedModelId), [
+    "cpu",
+  ]);
   cachedSession = session;
   cachedProvidersKey = "cpu";
   cachedEffective = effective;
@@ -396,12 +447,9 @@ function tokenize(phonemes: string): number[] {
   return [...phonemes].map((char) => vocab[char] || fallback_char);
 }
 
-async function getModel(_id: string): Promise<ArrayBuffer> {
+function getModelPath(_id: string): string {
   // Only model_q8f16 is embedded
-  const modelPath = path.join(MODELS_DIR, "model_q8f16.onnx");
-  const data = await fs.readFile(modelPath);
-  console.log("Loaded embedded model:", modelPath);
-  return new Uint8Array(data).buffer;
+  return path.join(MODELS_DIR, "model_q8f16.onnx");
 }
 
 async function getVoiceFile(id: string): Promise<ArrayBuffer> {
@@ -723,24 +771,40 @@ function trimWaveform(waveform: Float32Array): Float32Array {
 
 // createWavBuffer, buildAtempoChain, modifyWavSpeed, wavToMp3 are imported from shared-audio.ts
 
+// Requests that arrive together while no session is loaded (two Plays, or the
+// session released while idle) must not each build one: the first would be
+// overwritten and never released. Chain them so the later call reuses it.
+let sessionQueue: Promise<unknown> = Promise.resolve();
+
+function ensureSession(model: string, acceleration: Acceleration): Promise<ort.InferenceSession> {
+  const next = sessionQueue.then(() => ensureSessionNow(model, acceleration));
+  sessionQueue = next.catch(() => {});
+  return next;
+}
+
 // Get or create the ONNX session, reusing the module-level cache (shared with
 // generateVoice) when the model matches.
-async function ensureSession(
+async function ensureSessionNow(
   model: string,
   acceleration: Acceleration
 ): Promise<ort.InferenceSession> {
+  lastSessionRequest = { model, acceleration };
+  cancelIdleRelease();
   const requested = providersFor(acceleration);
   const key = requested.join(",");
   // A provider list that already failed at run time resolves straight to CPU.
   const effectiveRequested = runtimeFailedProviderKeys.has(key) ? ["cpu"] : requested;
   const effectiveKey = effectiveRequested.join(",");
   if (cachedSession && cachedModelId === model && cachedProvidersKey === effectiveKey) {
+    scheduleIdleRelease();
     return cachedSession;
   }
 
   const old = cachedSession;
-  const modelBuffer = await getModel(model);
-  const { session, effective } = await createSessionWithFallback(modelBuffer, effectiveRequested);
+  const { session, effective } = await createSessionWithFallback(
+    getModelPath(model),
+    effectiveRequested
+  );
   cachedSession = session;
   cachedModelId = model;
   cachedProvidersKey = effectiveKey;
@@ -757,6 +821,7 @@ async function ensureSession(
       /* best effort */
     }
   }
+  scheduleIdleRelease();
   return session;
 }
 
@@ -1237,6 +1302,7 @@ async function generateUnitsToStream(
 // Cleanup function for graceful shutdown
 async function cleanup(): Promise<void> {
   console.log("[Worker] Cleaning up...");
+  cancelIdleRelease();
 
   // Let in-flight inference settle before releasing the session (releasing
   // mid-run aborts the process with a native Napi::Error). isShuttingDown is
