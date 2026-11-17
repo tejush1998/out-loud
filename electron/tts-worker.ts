@@ -187,7 +187,13 @@ let lastSessionRequest: { model: string; acceleration: Acceleration } | null = n
 
 // Release the ONNX session after this long without inference. A loaded session
 // plus ORT's buffers holds ~300 MB, against ~135 MB for the rest of the app;
-// the cost is rebuilding it (~0.6 s) on the next Play.
+// the cost is rebuilding it (~1.4 s to first chunk vs ~0.6 s warm) on the
+// next Play. Note: ~85 MB stays resident even after release. That is ORT's
+// process-global CPU arena keeping its mmap'd chunks (they page to swap but
+// stay charged to our footprint); session.release() returns blocks to the
+// arena, not to the OS, and onnxruntime-node exposes no way to drain it.
+// Verified one-time via launch-vs-released vmmap diff + a second
+// generate/release cycle (143 MB, then 152 MB vs 58 MB launch) — not a leak.
 const IDLE_RELEASE_MS = 2 * 60_000;
 let idleReleaseTimer: ReturnType<typeof setTimeout> | null = null;
 
