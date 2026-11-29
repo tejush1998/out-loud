@@ -26,6 +26,13 @@
   <img src="./docs/assets/demo.gif" alt="Out Loud demo" width="720" />
 </p>
 
+> **About this fork.** This is a personal build of [Out Loud](https://github.com/light-cloud-com/out-loud). How it differs from the original:
+>
+> - **Fully offline.** No usage stats, no update checks, no name or email prompt. For new versions, check the original project's Releases page.
+> - **Lighter on memory.** The voice model unloads after a couple of minutes of no use. The next read takes about a second longer to start.
+> - **Video-player controls.** Space plays and pauses, ← / → skip 5 seconds, and you can click or drag the progress bar to jump around.
+> - **Bug fix.** "Read out loud" from the right-click menu speaks the text once, not twice.
+
 ---
 
 ## Contents
