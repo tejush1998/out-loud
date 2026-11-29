@@ -29,4 +29,13 @@ npm run electron:build    # app lands in releases/<platform>/
 
 PolyForm Noncommercial License 1.0.0: free for any non-commercial use. See [LICENSE](./LICENSE) and [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).
 
-Required Notice: Copyright Julia Kafarska. Original app by [Light Cloud Labs](https://labs.light-cloud.com) and contributors, built on [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), [espeak-ng](https://github.com/espeak-ng/espeak-ng) and [onnxruntime-node](https://onnxruntime.ai/).
+Required Notice: Copyright Julia Kafarska.
+
+## Credits
+
+All the real work is the original project's. Thank you to:
+
+- **[Julia Kafarska](https://github.com/light-cloud-com/out-loud)**, [Light Cloud Labs](https://labs.light-cloud.com) and the Out Loud contributors, who built the app. If you find it useful, [buy them a coffee](https://buymeacoffee.com/julia_hk).
+- [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache 2.0): the voice model
+- [espeak-ng](https://github.com/espeak-ng/espeak-ng): turns text into sounds for the model
+- [onnxruntime-node](https://onnxruntime.ai/): runs the model on your computer
