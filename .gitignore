@@ -37,3 +37,4 @@ vite.config.ts.timestamp-*
 *.provisionprofile
 *.p12
 *.cer
+seeker-extension/
